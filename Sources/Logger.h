@@ -90,6 +90,7 @@ typedef enum _LOG_LEVEL
     @param[in] Format - The format string.
  */
 VOID
+MV_ASMAPI
 LogMessage (
     _In_ LOG_LEVEL Level,
     _In_ CONST CHAR* FunctionName,
@@ -103,6 +104,7 @@ LogMessage (
     @param[in] Format - The format string.
  */
 VOID
+MV_ASMAPI
 LogEarlyErrorMessage (
     _In_ _Printf_format_string_ CONST CHAR* Format,
     ...

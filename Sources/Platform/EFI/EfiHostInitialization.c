@@ -76,9 +76,11 @@ typedef struct _PAGING_STRUCTURES
 } PAGING_STRUCTURES;
 
 //
-// Paging related.
+// Paging related. The paging structures are about 2MB and are allocated from
+// the runtime services data memory, instead of being a part of the image, to
+// keep the size of the image (and the firmware volume) small.
 //
-static PAGING_STRUCTURES g_HostPagingStructures;
+static PAGING_STRUCTURES* g_HostPagingStructures;
 static CR3 g_HostCr3;
 
 //
@@ -90,7 +92,7 @@ static IDTR g_HostIdtr;
 /*!
     @brief Initializes the host paging structures.
 
-    @details This function fills out the statically allocated paging structures
+    @details This function fills out the paging structures
         and builds the identity mapping. All translation is done with 2MB pages
         since not 4KB granularity configuration is not needed.
 
@@ -113,8 +115,8 @@ InitializeHostPagingStructures (
     UINT32 pml4Index;
 
     pml4Index = 0;
-    pml4 = g_HostPagingStructures.Pml4;
-    pdpt = g_HostPagingStructures.Pdpt[pml4Index];
+    pml4 = g_HostPagingStructures->Pml4;
+    pdpt = g_HostPagingStructures->Pdpt[pml4Index];
 
     //
     // Fill out PML4, PDPT, PDT.
@@ -125,7 +127,7 @@ InitializeHostPagingStructures (
 
     for (UINT32 pdptIndex = 0; pdptIndex < PDPTE_ENTRY_COUNT_64; ++pdptIndex)
     {
-        pdt = g_HostPagingStructures.Pdt[pml4Index][pdptIndex];
+        pdt = g_HostPagingStructures->Pdt[pml4Index][pdptIndex];
 
         pdpt[pdptIndex].Present = TRUE;
         pdpt[pdptIndex].Write = TRUE;
@@ -143,6 +145,25 @@ InitializeHostPagingStructures (
             pdt[pdIndex].Write = TRUE;
             pdt[pdIndex].LargePage = TRUE;
             pdt[pdIndex].PageFrameNumber = physicalAddress >> PAGE_SHIFT_2BM;
+        }
+    }
+
+    //
+    // Map the 2MB region containing the local APIC registers as uncacheable
+    // (PCD=1, PWT=1). The host accesses the xAPIC registers on behalf of the
+    // guest on AMD SVM (see EmulateApicWrite).
+    //
+    {
+        IA32_APIC_BASE_REGISTER apicBase;
+        ADDRESS_TRANSLATION_HELPER helper;
+
+        apicBase.Flags = __readmsr(IA32_APIC_BASE);
+        helper.AsUInt64 = (apicBase.ApicBase << PAGE_SHIFT);
+        if (helper.AsIndex.Pml4 == pml4Index)
+        {
+            pdt = g_HostPagingStructures->Pdt[pml4Index][helper.AsIndex.Pdpt];
+            pdt[helper.AsIndex.Pd].PageLevelCacheDisable = TRUE;
+            pdt[helper.AsIndex.Pd].PageLevelWriteThrough = TRUE;
         }
     }
 
@@ -215,12 +236,27 @@ InitializeHostIdt (
     g_HostIdtr.BaseAddress = (UINT64)(&g_HostIdt[0]);
 }
 
-VOID
+MV_STATUS
 InitializeHostEnvironment (
     )
 {
+    //
+    // Allocate the paging structures only once. They are never freed as the
+    // host may still be using them.
+    //
+    if (g_HostPagingStructures == NULL)
+    {
+        g_HostPagingStructures = AllocateSystemMemory(
+                            EFI_SIZE_TO_PAGES(sizeof(*g_HostPagingStructures)));
+        if (g_HostPagingStructures == NULL)
+        {
+            return MV_STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
     InitializeHostPagingStructures();
     InitializeHostIdt();
+    return MV_STATUS_SUCCESS;
 }
 
 CR3

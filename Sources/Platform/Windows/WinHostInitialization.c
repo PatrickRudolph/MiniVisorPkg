@@ -20,7 +20,7 @@
 static CR3 g_HostCr3;
 static IDTR g_HostIdtr;
 
-VOID
+MV_STATUS
 InitializeHostEnvironment (
     )
 {
@@ -28,6 +28,7 @@ InitializeHostEnvironment (
 
     g_HostCr3.Flags = __readcr3();
     __sidt(&g_HostIdtr);
+    return MV_STATUS_SUCCESS;
 }
 
 CR3

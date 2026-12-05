@@ -61,5 +61,22 @@ typedef struct _HYPERVISOR_CONTEXT
     // The state of the nested hypervisor if any.
     //
     struct _NEXTED_VMX_CONTEXT* NestedVmxContext;
+
+    //
+    // AMD SVM only. The guest VMCB (virtual address), and the physical addresses
+    // of the guest VMCB and the VMCB used to save and load the host state with
+    // VMSAVE and VMLOAD. The offsets of the PA fields are referenced from
+    // Asm.nasm/Asm.asm.
+    //
+    struct _VMCB* GuestVmcb;
+    UINT64 GuestVmcbPa;
+    UINT64 HostVmcbPa;
+
+    //
+    // AMD SVM only. The pointer to the SVM context shared across processors.
+    //
+    struct _SVM_SHARED_CONTEXT* SvmContext;
 } HYPERVISOR_CONTEXT;
 C_ASSERT((sizeof(HYPERVISOR_CONTEXT) % 0x10) == 0);
+C_ASSERT(OFFSET_OF(HYPERVISOR_CONTEXT, GuestVmcbPa) == 0x38);
+C_ASSERT(OFFSET_OF(HYPERVISOR_CONTEXT, HostVmcbPa) == 0x40);

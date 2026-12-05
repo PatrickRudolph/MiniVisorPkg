@@ -16,6 +16,7 @@
 #include "HostNesting.h"
 #include "Asm.h"
 #include "Ia32Utils.h"
+#include "Svm.h"
 
 //
 // Windows-specific:
@@ -851,6 +852,7 @@ HandleHalt (
  */
 _Must_inspect_result_
 BOOLEAN
+MV_ASMAPI
 HandleVmExit (
     _Inout_ INITIAL_HYPERVISOR_STACK* Stack
     )
@@ -871,6 +873,7 @@ HandleVmExit (
     guestContext.ContinueVm = TRUE;
     guestContext.Contexts = &Stack->HypervisorContext;
     guestContext.StackBasedRegisters = &Stack->GuestRegisters;
+    guestContext.Vmcb = NULL;
 
     //
     // Read some of commonly used guest registers that are stored in the VMCS
@@ -1018,10 +1021,31 @@ typedef struct _EXCEPTION_STACK
         guest register values.
  */
 VOID
+MV_ASMAPI
 HandleHostException (
     _In_ CONST EXCEPTION_STACK* Stack
     )
 {
+    //
+    // On AMD SVM, the host runs with GIF=0, which blocks NMI and INIT. GIF is
+    // set only while emulating the wait-for-SIPI state (see
+    // HandleSvmInitSignal), where NMI and INIT (#SX with VM_CR.R_INIT) are
+    // expected and should be discarded.
+    //
+    if (g_MvSvmMode != FALSE)
+    {
+        if ((Stack->InterruptNumber == Nmi) ||
+            ((Stack->InterruptNumber == 30) && (Stack->ErrorCode == SVM_SX_ERROR_CODE_INIT)))
+        {
+            return;
+        }
+        LOG_ERROR("Exception or interrupt 0x%llx(0x%llx)", Stack->InterruptNumber, Stack->ErrorCode);
+        LOG_ERROR("RIP  - %016llx, CS  - %016llx, RFLAGS - %016llx", Stack->Rip, Stack->Cs, Stack->Rflags.Flags);
+        LOG_ERROR("RAX  - %016llx, RCX - %016llx, RDX - %016llx", Stack->Rax, Stack->Rcx, Stack->Rdx);
+        LOG_ERROR("CR2  - %016llx", __readcr2());
+        MV_PANIC();
+    }
+
     //
     // Enable NMI-window exiting if NMI occurred during VMX root mode so that
     // we can re-inject it when possible.
@@ -1075,6 +1099,7 @@ typedef struct _VMENTRY_FAILURE_STACK
         guest register values.
  */
 VOID
+MV_ASMAPI
 HandleVmExitFailure (
     _In_ CONST VMENTRY_FAILURE_STACK* Stack
     )

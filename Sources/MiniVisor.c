@@ -19,6 +19,8 @@
 #include "HostNesting.h"
 #include "Ia32Utils.h"
 #include "MemoryAccess.h"
+#include "Svm.h"
+#include "HostSvm.h"
 
 //
 // Memory layout of hypervisor stack which is constructed by the kernel-mode
@@ -118,6 +120,12 @@ typedef struct _PER_PROCESSOR_CONTEXT
     GDTR OriginalGdtr;
 
     //
+    // AMD SVM only. Indicates that the attempt to launch the guest was made. This
+    // is used to distinguish the first and second executions of the code
+    // following capture of the guest RIP in EnableHypervisor.
+    //
+
+    //
     // The page-aligned, 4KB-size region used for the VMXON instruction.
     //
     DECLSPEC_ALIGN(PAGE_SIZE) VMXON VmxOnRegion;
@@ -133,6 +141,15 @@ typedef struct _PER_PROCESSOR_CONTEXT
     // populated by set up code before hypervisor starts.
     //
     DECLSPEC_ALIGN(PAGE_SIZE) HYPERVISOR_INITIAL_STACK_DATA HypervisorStack;
+
+    //
+    // AMD SVM only. The VMCB for the guest, the VMCB used to save and restore
+    // the host state with VMSAVE and VMLOAD, and the host save area specified by
+    // the VM_HSAVE_PA MSR.
+    //
+    DECLSPEC_ALIGN(PAGE_SIZE) VMCB GuestVmcb;
+    DECLSPEC_ALIGN(PAGE_SIZE) VMCB HostStateVmcb;
+    DECLSPEC_ALIGN(PAGE_SIZE) UINT8 HostSaveArea[PAGE_SIZE];
 } PER_PROCESSOR_CONTEXT;
 
 //
@@ -149,9 +166,20 @@ typedef struct _SHARED_PROCESSOR_CONTEXT
     UINT32 NumberOfContexts;
 
     //
+    // AMD SVM only. The SVM context shared across all processors.
+    //
+    SVM_SHARED_CONTEXT SvmContext;
+
+    //
     // The MSR bitmap used across all processors.
     //
     DECLSPEC_ALIGN(PAGE_SIZE) MSR_BITMAPS MsrBitmaps;
+
+    //
+    // AMD SVM only. The MSR and I/O permission maps used across all processors.
+    //
+    DECLSPEC_ALIGN(PAGE_SIZE) SVM_MSR_PERMISSION_MAP MsrPermissionMap;
+    DECLSPEC_ALIGN(PAGE_SIZE) SVM_IO_PERMISSION_MAP IoPermissionMap;
 
     //
     // An array of PER_PROCESSOR_CONTEXTs. Each context is associated with and
@@ -159,6 +187,13 @@ typedef struct _SHARED_PROCESSOR_CONTEXT
     //
     PER_PROCESSOR_CONTEXT Contexts[ANYSIZE_ARRAY];
 } SHARED_PROCESSOR_CONTEXT;
+
+MV_SECTION_PAGED
+static
+VOID
+CleanupSvmSharedContext (
+    _Inout_ SVM_SHARED_CONTEXT* SvmContext
+    );
 
 /*!
     @brief Returns the VM control value that is adjusted in consideration with
@@ -412,7 +447,14 @@ DisableHypervisor (
     // Issues the hypercall to uninstall the hypervisor. This hypercall returns
     // the address of the shared processor context on success.
     //
-    returnedAddress = (SHARED_PROCESSOR_CONTEXT*)AsmVmxCall(MV_VMCALL_UNINSTALL, 0, 0, 0);
+    if (g_MvSvmMode != FALSE)
+    {
+        returnedAddress = (SHARED_PROCESSOR_CONTEXT*)AsmVmmCall(MV_VMCALL_UNINSTALL, 0, 0, 0);
+    }
+    else
+    {
+        returnedAddress = (SHARED_PROCESSOR_CONTEXT*)AsmVmxCall(MV_VMCALL_UNINSTALL, 0, 0, 0);
+    }
     MV_ASSERT(returnedAddress != NULL);
 
     //
@@ -431,7 +473,10 @@ DisableHypervisor (
     // Clean up the per-processor data structures.
     //
     processorContext = &(*sharedProcessorContextsAddress)->Contexts[GetCurrentProcessorNumber()];
-    CleanupExtendedPageTables(&processorContext->EptContext);
+    if (g_MvSvmMode == FALSE)
+    {
+        CleanupExtendedPageTables(&processorContext->EptContext);
+    }
     CleanupMemoryAccess(&processorContext->MemoryAccessContext);
     CleanupGdt(&processorContext->OriginalGdtr);
 
@@ -457,6 +502,10 @@ DisableHypervisorOnAllProcessors (
     RunOnAllProcessors(DisableHypervisor, &sharedProcessorContext);
     if (sharedProcessorContext != NULL)
     {
+        if (g_MvSvmMode != FALSE)
+        {
+            CleanupSvmSharedContext(&sharedProcessorContext->SvmContext);
+        }
         MmFreePages(sharedProcessorContext);
     }
 }
@@ -556,6 +605,480 @@ IsVmxAvailable (
 
 Exit:
     return vmxAvailable;
+}
+
+/*!
+    @brief Tests whether the processor is made by AMD (or Hygon) and so, AMD SVM
+        should be used instead of Intel VT-x.
+
+    @return TRUE when the processor is an AMD processor.
+ */
+static
+_Must_inspect_result_
+BOOLEAN
+IsAmdProcessor (
+    )
+{
+    int registers[4];
+
+    __cpuid(registers, CPUID_SIGNATURE);
+
+    //
+    // "AuthenticAMD" or "HygonGenuine" in EBX, EDX, ECX.
+    //
+    return (((registers[1] == 'htuA') && (registers[3] == 'itne') && (registers[2] == 'DMAc')) ||
+            ((registers[1] == 'ogyH') && (registers[3] == 'neGn') && (registers[2] == 'eniu')));
+}
+
+/*!
+    @brief Tests whether AMD SVM is available with required capabilities for
+        this hypervisor.
+
+    @return TRUE when SVM is available for this hypervisor; otherwise FALSE.
+ */
+static
+_Must_inspect_result_
+BOOLEAN
+IsSvmAvailable (
+    )
+{
+    BOOLEAN svmAvailable;
+    int registers[4];
+
+    svmAvailable = FALSE;
+
+    //
+    // "If CPUID Fn8000_0001_ECX[SVM] = 0, the processor does not support SVM."
+    // See: 15.4 Enabling SVM
+    //
+    __cpuid(registers, CPUID_SVM_EXTENDED_FEATURES);
+    if (!BooleanFlagOn((UINT32)registers[2], CPUID_SVM_EXTENDED_FEATURES_ECX_SVM))
+    {
+        LOG_ERROR("SVM is not available.");
+        goto Exit;
+    }
+
+    //
+    // NPT is built with 1GB pages.
+    //
+    if (!BooleanFlagOn((UINT32)registers[3], CPUID_SVM_EXTENDED_FEATURES_EDX_PAGE1GB))
+    {
+        LOG_ERROR("1GB pages are not supported.");
+        goto Exit;
+    }
+
+    //
+    // "If VM_CR.SVMDIS = 1, SVM is disabled by the BIOS"
+    //
+    if (BooleanFlagOn(__readmsr(SVM_MSR_VM_CR), SVM_VM_CR_SVMDIS))
+    {
+        LOG_ERROR("SVM is disabled by the firmware (VM_CR.SVMDIS).");
+        goto Exit;
+    }
+
+    //
+    // Nested paging is required to handle the real-mode guest (after INIT),
+    // and next RIP saving is required to advance the guest RIP.
+    //
+    __cpuid(registers, CPUID_SVM_FEATURES);
+    if (!BooleanFlagOn((UINT32)registers[3], CPUID_SVM_FEATURES_EDX_NP) ||
+        !BooleanFlagOn((UINT32)registers[3], CPUID_SVM_FEATURES_EDX_NRIPS))
+    {
+        LOG_ERROR("NPT or NRIP save is not supported : %08x", registers[3]);
+        goto Exit;
+    }
+
+    svmAvailable = TRUE;
+
+Exit:
+    return svmAvailable;
+}
+
+/*!
+    @brief Initializes the SVM context shared across all processors.
+
+    @param[in,out] SharedProcessorContext - The pointer to the shared processor
+        context.
+
+    @return MV_STATUS_SUCCESS on success; otherwise, an appropriate error code.
+ */
+MV_SECTION_PAGED
+static
+_Must_inspect_result_
+MV_STATUS
+InitializeSvmSharedContext (
+    _Inout_ SHARED_PROCESSOR_CONTEXT* SharedProcessorContext
+    )
+{
+    MV_STATUS status;
+    SVM_SHARED_CONTEXT* svmContext;
+    IA32_APIC_BASE_REGISTER apicBase;
+    int registers[4];
+    UINT64 vmCr;
+
+    PAGED_CODE();
+
+    svmContext = &SharedProcessorContext->SvmContext;
+
+    if (IsSvmAvailable() == FALSE)
+    {
+        status = MV_STATUS_HV_OPERATION_FAILED;
+        goto Exit;
+    }
+
+    svmContext->NumberOfProcessors = SharedProcessorContext->NumberOfContexts;
+    svmContext->Processors = MmAllocatePages((UINT16)BYTES_TO_PAGES(
+                sizeof(SVM_PROCESSOR_STATE) * svmContext->NumberOfProcessors));
+    if (svmContext->Processors == NULL)
+    {
+        status = MV_STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
+
+    __cpuid(registers, CPUID_SVM_FEATURES);
+    svmContext->DecodeAssists = BooleanFlagOn((UINT32)registers[3], CPUID_SVM_FEATURES_EDX_DECODE_ASSISTS);
+    svmContext->FlushByAsid = BooleanFlagOn((UINT32)registers[3], CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID);
+
+    apicBase.Flags = __readmsr(IA32_APIC_BASE);
+    svmContext->ApicBasePa = (apicBase.ApicBase << PAGE_SHIFT);
+
+    //
+    // Check whether INIT can be redirected to #SX by VM_CR.R_INIT. Without it,
+    // INIT sent to a virtualized processor would reset it, losing the hypervisor.
+    // "LOCK" only locks the LOCK and SVMDIS bits.
+    //
+    svmContext->OriginalVmCr = __readmsr(SVM_MSR_VM_CR);
+    __writemsr(SVM_MSR_VM_CR, svmContext->OriginalVmCr | SVM_VM_CR_R_INIT);
+    vmCr = __readmsr(SVM_MSR_VM_CR);
+    __writemsr(SVM_MSR_VM_CR, svmContext->OriginalVmCr);
+    svmContext->InitRedirection = BooleanFlagOn(vmCr, SVM_VM_CR_R_INIT);
+
+    if (svmContext->NumberOfProcessors > 1)
+    {
+        if (svmContext->InitRedirection == FALSE)
+        {
+            LOG_ERROR("VM_CR.R_INIT is not supported. INIT cannot be intercepted.");
+            LOG_ERROR("Configure the system to be a single processor.");
+            status = MV_STATUS_HV_OPERATION_FAILED;
+            goto Exit;
+        }
+
+        __cpuid(registers, CPUID_VERSION_INFORMATION);
+        if (BooleanFlagOn((UINT32)registers[2], CPUID_FEATURE_ECX_HYPERVISOR))
+        {
+            LOG_WARNING("Running under a hypervisor. INIT redirection (VM_CR.R_INIT)");
+            LOG_WARNING("may not be emulated, and AP startup may fail.");
+        }
+    }
+
+    LOG_INFO("SVM: APIC base %016llx, decode assists %u, flush by ASID %u, INIT redirection %u",
+             svmContext->ApicBasePa,
+             svmContext->DecodeAssists,
+             svmContext->FlushByAsid,
+             svmContext->InitRedirection);
+
+    status = InitializeNestedPageTables(svmContext);
+    if (MV_ERROR(status))
+    {
+        LOG_ERROR("InitializeNestedPageTables failed : %08x", status);
+        goto Exit;
+    }
+
+    //
+    // Intercept:
+    //  - EFER, to keep SVME set and hide it from the guest,
+    //  - VM_CR and VM_HSAVE_PA, to hide and protect SVM,
+    //  - microcode patch level and loader, to prevent microcode update,
+    //  - the x2APIC ICR, for the INIT-SIPI-SIPI emulation,
+    //  - PAT, to virtualize it with G_PAT (guest RDMSR and WRMSR of PAT access
+    //    the host PAT otherwise),
+    //  - writes to MTRRs, to prevent the guest from changing the memory types
+    //    on the physical processor. See IsMtrrMsr in HostSvm.c.
+    //
+    RtlZeroMemory(&SharedProcessorContext->MsrPermissionMap,
+                  sizeof(SharedProcessorContext->MsrPermissionMap));
+    RtlZeroMemory(&SharedProcessorContext->IoPermissionMap,
+                  sizeof(SharedProcessorContext->IoPermissionMap));
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_EFER, OperationRead, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_EFER, OperationWrite, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_VM_CR, OperationRead, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_VM_CR, OperationWrite, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_VM_HSAVE_PA, OperationRead, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_VM_HSAVE_PA, OperationWrite, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_PATCH_LEVEL, OperationRead, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_PATCH_LOADER, OperationWrite, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_X2APIC_ICR, OperationWrite, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, IA32_PAT, OperationRead, TRUE);
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, IA32_PAT, OperationWrite, TRUE);
+    for (IA32_MSR_ADDRESS msr = IA32_MTRR_PHYSBASE0; msr <= IA32_MTRR_FIX4K_F8000; ++msr)
+    {
+        if (IsMtrrMsr(msr) != FALSE)
+        {
+            UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, msr, OperationWrite, TRUE);
+        }
+    }
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_MTRR_DEF_TYPE, OperationWrite, TRUE);
+
+    status = MV_STATUS_SUCCESS;
+
+Exit:
+    if (MV_ERROR(status))
+    {
+        CleanupSvmSharedContext(svmContext);
+    }
+    return status;
+}
+
+/*!
+    @brief Cleans up the SVM context shared across all processors.
+
+    @param[in,out] SvmContext - The SVM shared context.
+ */
+MV_SECTION_PAGED
+static
+VOID
+CleanupSvmSharedContext (
+    _Inout_ SVM_SHARED_CONTEXT* SvmContext
+    )
+{
+    PAGED_CODE();
+
+    CleanupNestedPageTables(SvmContext);
+    if (SvmContext->Processors != NULL)
+    {
+        MmFreePages(SvmContext->Processors);
+        SvmContext->Processors = NULL;
+    }
+}
+
+/*!
+    @brief Sets up the VMCB and initial hypervisor stack values for AMD SVM.
+
+    @details The guest starts with the current processor state, at the RIP and
+        RSP saved in the processor context.
+
+    @param[in] SharedProcessorContext - The pointer to the shared processor context.
+
+    @param[in,out] ProcessorContext - The pointer to the per-processor context
+        for this processor.
+
+    @return MV_STATUS_SUCCESS on success, or an appropriate status code on error.
+ */
+static
+_Must_inspect_result_
+MV_STATUS
+SetupVmcb (
+    _In_ SHARED_PROCESSOR_CONTEXT* SharedProcessorContext,
+    _Inout_ PER_PROCESSOR_CONTEXT* ProcessorContext
+    )
+{
+    MV_STATUS status;
+    SVM_SHARED_CONTEXT* svmContext;
+    SVM_PROCESSOR_STATE* processorState;
+    VMCB* vmcb;
+    VMCB_CONTROL_AREA* control;
+    VMCB_STATE_SAVE_AREA* state;
+    BOOLEAN svmEnabled;
+    GDTR gdtr;
+    IDTR idtr;
+    UINT64 guestVmcbPa, hostVmcbPa;
+    HYPERVISOR_CONTEXT* hypervisorContext;
+
+    svmEnabled = FALSE;
+    svmContext = &SharedProcessorContext->SvmContext;
+    processorState = &svmContext->Processors[GetCurrentProcessorNumber()];
+    vmcb = &ProcessorContext->GuestVmcb;
+    control = &vmcb->ControlArea;
+    state = &vmcb->StateSaveArea;
+
+    //
+    // Check the availability on each processor.
+    //
+    if (IsSvmAvailable() == FALSE)
+    {
+        LOG_ERROR("IsSvmAvailable failed.");
+        status = MV_STATUS_HV_OPERATION_FAILED;
+        goto Exit;
+    }
+
+    //
+    // Set up GDT and TR in the same way as for VT-x. SVM does not require TR to
+    // be configured, but this keeps the host and guest environment consistent
+    // across processor vendors.
+    //
+    InitializeGdt(&ProcessorContext->HostGuestTss,
+                  ProcessorContext->HostGuestGdt,
+                  sizeof(ProcessorContext->HostGuestGdt),
+                  &ProcessorContext->OriginalGdtr);
+
+    //
+    // Enable SVM, set the host save area, and redirect INIT to #SX.
+    // See: 15.4 Enabling SVM
+    // See: 15.30.4 VM_HSAVE_PA MSR (C001_0117h)
+    //
+    __writemsr(SVM_MSR_EFER, __readmsr(SVM_MSR_EFER) | SVM_EFER_SVME);
+    svmEnabled = TRUE;
+    __writemsr(SVM_MSR_VM_HSAVE_PA, GetPhysicalAddress(ProcessorContext->HostSaveArea));
+    if (svmContext->InitRedirection != FALSE)
+    {
+        __writemsr(SVM_MSR_VM_CR, __readmsr(SVM_MSR_VM_CR) | SVM_VM_CR_R_INIT);
+    }
+
+    _sgdt(&gdtr);
+    __sidt(&idtr);
+
+    RtlZeroMemory(vmcb, sizeof(*vmcb));
+    RtlZeroMemory(&ProcessorContext->HostStateVmcb, sizeof(ProcessorContext->HostStateVmcb));
+
+    //
+    // Control area. Intercept:
+    //  - CPUID, to report MiniVisor and hide SVM,
+    //  - MSR access according with the MSR permission map,
+    //  - shutdown (triple fault), for diagnostics,
+    //  - all SVM instructions, as SVM is reported as unavailable (VMRUN must be
+    //    intercepted, per the architecture),
+    //  - #SX, which is a redirected INIT (VM_CR.R_INIT),
+    //  - #DE, purely for demonstration (see HandleSvmDivideError).
+    //
+    control->InterceptMisc1 = SVM_INTERCEPT_MISC1_CPUID |
+                              SVM_INTERCEPT_MISC1_MSR_PROT |
+                              SVM_INTERCEPT_MISC1_SHUTDOWN;
+    control->InterceptMisc2 = SVM_INTERCEPT_MISC2_VMRUN |
+                              SVM_INTERCEPT_MISC2_VMMCALL |
+                              SVM_INTERCEPT_MISC2_VMLOAD |
+                              SVM_INTERCEPT_MISC2_VMSAVE |
+                              SVM_INTERCEPT_MISC2_STGI |
+                              SVM_INTERCEPT_MISC2_CLGI |
+                              SVM_INTERCEPT_MISC2_SKINIT;
+    control->InterceptException = (1u << DivideError);
+    if (svmContext->InitRedirection != FALSE)
+    {
+        control->InterceptException |= (1u << 30);
+    }
+    control->IopmBasePa = GetPhysicalAddress(&SharedProcessorContext->IoPermissionMap);
+    control->MsrpmBasePa = GetPhysicalAddress(&SharedProcessorContext->MsrPermissionMap);
+    control->GuestAsid = 1;
+    control->TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
+    control->NpEnable = SVM_NP_ENABLE;
+    control->NCr3 = svmContext->NptPml4Pa;
+
+    //
+    // State save area. The guest starts with the current state.
+    //
+    state->Es.Selector = AsmReadEs();
+    state->Cs.Selector = AsmReadCs();
+    state->Ss.Selector = AsmReadSs();
+    state->Ds.Selector = AsmReadDs();
+    state->Es.Attrib = GetSegmentAttributeForSvm(AsmReadEs());
+    state->Cs.Attrib = GetSegmentAttributeForSvm(AsmReadCs());
+    state->Ss.Attrib = GetSegmentAttributeForSvm(AsmReadSs());
+    state->Ds.Attrib = GetSegmentAttributeForSvm(AsmReadDs());
+    state->Es.Limit = __segmentlimit(AsmReadEs());
+    state->Cs.Limit = __segmentlimit(AsmReadCs());
+    state->Ss.Limit = __segmentlimit(AsmReadSs());
+    state->Ds.Limit = __segmentlimit(AsmReadDs());
+    state->Es.Base = GetSegmentBase(gdtr.BaseAddress, AsmReadEs());
+    state->Cs.Base = GetSegmentBase(gdtr.BaseAddress, AsmReadCs());
+    state->Ss.Base = GetSegmentBase(gdtr.BaseAddress, AsmReadSs());
+    state->Ds.Base = GetSegmentBase(gdtr.BaseAddress, AsmReadDs());
+    state->Gdtr.Base = gdtr.BaseAddress;
+    state->Gdtr.Limit = gdtr.Limit;
+    state->Idtr.Base = idtr.BaseAddress;
+    state->Idtr.Limit = idtr.Limit;
+    state->Cpl = (UINT8)(AsmReadCs() & 0x3);
+    state->Efer = __readmsr(SVM_MSR_EFER);
+    state->Cr0 = __readcr0();
+    state->Cr2 = __readcr2();
+    state->Cr3 = __readcr3();
+    state->Cr4 = __readcr4();
+    state->Dr6 = __readdr(6);
+    state->Dr7 = __readdr(7);
+    state->Rflags = __readeflags();
+    //
+    // RIP and RSP are set by AsmSvmLaunch.
+    //
+    state->Rax = 0;
+    state->GPat = __readmsr(IA32_PAT);
+
+    //
+    // Save FS, GS, TR, LDTR (including hidden parts), KernelGsBase, STAR,
+    // LSTAR, CSTAR, SFMASK and SYSENTER MSRs into the guest VMCB, and the same
+    // for the host. Those states are swapped with VMLOAD and VMSAVE in
+    // AsmSvmLaunch.
+    //
+    guestVmcbPa = GetPhysicalAddress(vmcb);
+    hostVmcbPa = GetPhysicalAddress(&ProcessorContext->HostStateVmcb);
+    __svm_vmsave(guestVmcbPa);
+    __svm_vmsave(hostVmcbPa);
+
+    //
+    // Register this processor for the INIT-SIPI-SIPI emulation.
+    //
+    processorState->ApicId = GetCurrentApicId();
+    processorState->SipiState = SVM_SIPI_STATE_RUNNING;
+    processorState->Virtualized = FALSE;
+
+    //
+    // Finally, place necessary data for hypervisor into the hypervisor stack.
+    //
+    hypervisorContext = &ProcessorContext->HypervisorStack.u.Layout.Context;
+    hypervisorContext->ProcessorNumber = GetCurrentProcessorNumber();
+    hypervisorContext->SharedMsrBitmaps = &SharedProcessorContext->MsrBitmaps;
+    hypervisorContext->SharedProcessorContext = SharedProcessorContext;
+    hypervisorContext->EptContext = NULL;
+    hypervisorContext->MemoryAccessContext = &ProcessorContext->MemoryAccessContext;
+    hypervisorContext->NestedVmxContext = NULL;
+    hypervisorContext->GuestVmcb = vmcb;
+    hypervisorContext->GuestVmcbPa = guestVmcbPa;
+    hypervisorContext->HostVmcbPa = hostVmcbPa;
+    hypervisorContext->SvmContext = svmContext;
+    ProcessorContext->MemoryAccessContext.GuestVmcb = vmcb;
+
+    status = MV_STATUS_SUCCESS;
+
+Exit:
+    if (MV_ERROR(status))
+    {
+        if (svmEnabled != FALSE)
+        {
+            __writemsr(SVM_MSR_VM_CR, svmContext->OriginalVmCr);
+            __writemsr(SVM_MSR_VM_HSAVE_PA, 0);
+            __writemsr(SVM_MSR_EFER, __readmsr(SVM_MSR_EFER) & ~SVM_EFER_SVME);
+        }
+        if (ProcessorContext->OriginalGdtr.BaseAddress != 0)
+        {
+            CleanupGdt(&ProcessorContext->OriginalGdtr);
+        }
+    }
+    return status;
+}
+
+/*!
+    @brief Disables SVM on the current processor after launching the guest
+        failed.
+
+    @param[in] SharedProcessorContext - The pointer to the shared processor context.
+
+    @param[in,out] ProcessorContext - The pointer to the per-processor context.
+ */
+static
+VOID
+CleanupSvmAfterLaunchFailure (
+    _In_ SHARED_PROCESSOR_CONTEXT* SharedProcessorContext,
+    _Inout_ PER_PROCESSOR_CONTEXT* ProcessorContext
+    )
+{
+    //
+    // HandleSvmExit (TerminateSvm) already disabled SVM and restored VM_CR on
+    // VMRUN failure. Just make sure and clean up GDT.
+    //
+    if (BooleanFlagOn(__readmsr(SVM_MSR_EFER), SVM_EFER_SVME))
+    {
+        __writemsr(SVM_MSR_VM_CR, SharedProcessorContext->SvmContext.OriginalVmCr);
+        __writemsr(SVM_MSR_VM_HSAVE_PA, 0);
+        __writemsr(SVM_MSR_EFER, __readmsr(SVM_MSR_EFER) & ~SVM_EFER_SVME);
+    }
+    CleanupGdt(&ProcessorContext->OriginalGdtr);
 }
 
 /*!
@@ -1091,6 +1614,51 @@ EnableHypervisor (
     //
     //MV_DEBUG_BREAK();
 
+    if (g_MvSvmMode != FALSE)
+    {
+        //
+        // AMD SVM. Unlike the VMX path, the guest does not resume at the RIP
+        // captured above: AsmSvmLaunch sets the guest RIP and RSP so that the
+        // guest starts by returning from AsmSvmLaunch with all non-volatile
+        // registers preserved. Resuming at the captured RIP is not safe since
+        // SetupVmcb may clobber registers the compiler expects to be preserved
+        // between the capture and the code after it.
+        //
+        processorContext->Status = SetupVmcb(sharedProcessorContext, processorContext);
+        if (MV_ERROR(processorContext->Status))
+        {
+            LOG_ERROR("SetupVmcb failed : %08x", processorContext->Status);
+            goto Exit;
+        }
+
+        //
+        // Switch to the host CR3 and IDT, which are saved into the host save
+        // area by VMRUN and restored on #VMEXIT. The guest CR3 and IDT were
+        // captured into the VMCB already. Interrupts must be disabled since
+        // the host IDT does not handle them. The guest RFLAGS was captured
+        // before this, so the guest runs with the original RFLAGS.IF.
+        //
+        sharedProcessorContext->SvmContext.Processors[processorNumber].Virtualized = TRUE;
+        _disable();
+        __writecr3(GetHostCr3().Flags);
+        __lidt((VOID*)GetHostIdtr());
+        AsmSvmLaunch((UINT64)&processorContext->HypervisorStack.u.Layout.Context,
+                     &processorContext->GuestVmcb);
+
+        //
+        // Running as the guest, or VMRUN failed (VMEXIT_INVALID), in which case
+        // the hypervisor already restored the guest state and disabled SVM.
+        //
+        if (IsMiniVisorInstalled() == FALSE)
+        {
+            LOG_ERROR("VMRUN failed");
+            sharedProcessorContext->SvmContext.Processors[processorNumber].Virtualized = FALSE;
+            processorContext->Status = MV_STATUS_HV_OPERATION_FAILED;
+            CleanupSvmAfterLaunchFailure(sharedProcessorContext, processorContext);
+        }
+        goto Exit;
+    }
+
     if (IsMiniVisorInstalled() == FALSE)
     {
         VMX_RESULT result;
@@ -1246,7 +1814,7 @@ EnableHypervisorOnAllProcessors (
     //
     // Allocate the context.
     //
-    sharedProcessorContext = MmAllocatePages((UINT8)BYTES_TO_PAGES(allocationSize));
+    sharedProcessorContext = MmAllocatePages((UINT16)BYTES_TO_PAGES(allocationSize));
     if (sharedProcessorContext == NULL)
     {
         status = MV_STATUS_INSUFFICIENT_RESOURCES;
@@ -1254,6 +1822,18 @@ EnableHypervisorOnAllProcessors (
     }
     sharedProcessorContext->NumberOfContexts = numberOfProcessors;
     InitializeMsrBitmaps(&sharedProcessorContext->MsrBitmaps);
+
+    if (g_MvSvmMode != FALSE)
+    {
+        status = InitializeSvmSharedContext(sharedProcessorContext);
+        if (MV_ERROR(status))
+        {
+            LOG_ERROR("InitializeSvmSharedContext failed : %08x", status);
+            MmFreePages(sharedProcessorContext);
+            sharedProcessorContext = NULL;
+            goto Exit;
+        }
+    }
 
     //
     // Start virtualizing processors one-by-one. This is done by changing
@@ -1309,6 +1889,10 @@ Exit:
         {
             if (sharedProcessorContext != NULL)
             {
+                if (g_MvSvmMode != FALSE)
+                {
+                    CleanupSvmSharedContext(&sharedProcessorContext->SvmContext);
+                }
                 MmFreePages(sharedProcessorContext);
             }
         }
@@ -1352,7 +1936,18 @@ InitializeMiniVisor (
         goto Exit;
     }
 
-    LOG_INFO("Installing MiniVisor.");
+    //
+    // Select the virtualization technology based on the processor vendor.
+    //
+    g_MvSvmMode = IsAmdProcessor();
+    if (g_MvSvmMode != FALSE)
+    {
+        LOG_INFO("Installing MiniVisor (AMD SVM).");
+    }
+    else
+    {
+        LOG_INFO("Installing MiniVisor (Intel VT-x).");
+    }
 
     //
     // Compute the required memory size and initialize the memory manager with it.
@@ -1368,7 +1963,7 @@ InitializeMiniVisor (
     // 512 EPT page tables). Add 64 pages for the rest of EPT tables, control
     // structures etc.
     //
-    status = MmInitializeMemoryManager(GetActiveProcessorCount() * (512 + 64));
+    status = MmInitializeMemoryManager(GetActiveProcessorCount() * (512 + 80));
     if (MV_ERROR(status))
     {
         LOG_ERROR("MmInitializeMemoryManager failed : %08x", status);
@@ -1380,14 +1975,22 @@ InitializeMiniVisor (
     // Prepare environments for the host. This includes initialization of CR3 and
     // IDTR, but how those set up depend on the platform.
     //
-    InitializeHostEnvironment();
+    status = InitializeHostEnvironment();
+    if (MV_ERROR(status))
+    {
+        LOG_ERROR("InitializeHostEnvironment failed : %08x", status);
+        goto Exit;
+    }
 
     //
     // Build the mapping of "physical address to memory type", based on the memory
     // type range registers (MTRRs). This information is required to set up
     // extended page tables.
     //
-    InitializeMemoryTypeMapping();
+    if (g_MvSvmMode == FALSE)
+    {
+        InitializeMemoryTypeMapping();
+    }
 
     //
     // Install the hypervisor.

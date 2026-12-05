@@ -369,6 +369,36 @@ FreeReservedVirtualAddress (
     FreeSystemMemory(BaseAddress, PageCount);
 }
 
+//
+// The parameters for RunOnAllProcessorsTrampoline.
+//
+typedef struct _RUN_ON_ALL_PROCESSORS_CONTEXT
+{
+    USER_PASSIVE_CALLBACK* Callback;
+    VOID* Context;
+} RUN_ON_ALL_PROCESSORS_CONTEXT;
+
+/*!
+    @brief Calls the user callback on the AP.
+
+    @details EFI_AP_PROCEDURE uses the EFIAPI calling convention, which may differ
+        from the default calling convention of USER_PASSIVE_CALLBACK (eg, GCC).
+
+    @param[in] Buffer - The pointer to RUN_ON_ALL_PROCESSORS_CONTEXT.
+ */
+static
+VOID
+EFIAPI
+RunOnAllProcessorsTrampoline (
+    VOID* Buffer
+    )
+{
+    RUN_ON_ALL_PROCESSORS_CONTEXT* context;
+
+    context = Buffer;
+    context->Callback(context->Context);
+}
+
 VOID
 RunOnAllProcessors (
     USER_PASSIVE_CALLBACK* Callback,
@@ -376,6 +406,7 @@ RunOnAllProcessors (
     )
 {
     EFI_STATUS status;
+    RUN_ON_ALL_PROCESSORS_CONTEXT context;
 
     Callback(Context);
     if (GetActiveProcessorCount() == 1)
@@ -383,12 +414,14 @@ RunOnAllProcessors (
         goto Exit;
     }
 
+    context.Callback = Callback;
+    context.Context = Context;
     status = g_MpServices->StartupAllAPs(g_MpServices,
-                                         (EFI_AP_PROCEDURE)Callback,
+                                         RunOnAllProcessorsTrampoline,
                                          TRUE,
                                          NULL,
                                          0,
-                                         Context,
+                                         &context,
                                          NULL);
     if (EFI_ERROR(status))
     {

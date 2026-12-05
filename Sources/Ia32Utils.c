@@ -10,6 +10,7 @@
 #include "Ia32Utils.h"
 #include "Asm.h"
 #include "Logger.h"
+#include "Svm.h"
 
 _Use_decl_annotations_
 UINT64
@@ -69,6 +70,37 @@ GetSegmentAccessRight (
 
 Exit:
     return accessRight.Flags;
+}
+
+_Use_decl_annotations_
+UINT16
+GetSegmentAttributeForSvm (
+    UINT16 SegmentSelector
+    )
+{
+    SEGMENT_SELECTOR segmentSelector;
+    UINT32 nativeAccessRight;
+
+    //
+    // The null selector does not have valid attributes.
+    //
+    segmentSelector.Flags = SegmentSelector;
+    if ((segmentSelector.Table == 0) &&
+        (segmentSelector.Index == 0))
+    {
+        return 0;
+    }
+
+    //
+    // LAR returns the descriptor bits 47:40 in bits 15:8 and the descriptor
+    // bits 55:52 in bits 23:20. The VMCB format packs them into bits 7:0 and
+    // 11:8 respectively.
+    // See: 15.5.1 Basic Operation, "Segment State in the VMCB"
+    //
+    nativeAccessRight = AsmLoadAccessRightsByte(SegmentSelector);
+    MV_ASSERT(nativeAccessRight);
+    return (UINT16)(((nativeAccessRight >> 8) & 0xff) |
+                    ((nativeAccessRight >> 12) & 0xf00));
 }
 
 /*!

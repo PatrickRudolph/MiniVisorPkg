@@ -29,6 +29,12 @@ typedef struct _MEMORY_ACCESS_CONTEXT
     // ReservedPage with the 4KB page (and not the large page).
     //
     PTE_64* AllocatedPageTable;
+
+    //
+    // AMD SVM only. The guest VMCB to read the guest CR3 from. NULL on Intel
+    // VT-x, where the guest CR3 is read from the current VMCS.
+    //
+    struct _VMCB* GuestVmcb;
 } MEMORY_ACCESS_CONTEXT;
 
 //

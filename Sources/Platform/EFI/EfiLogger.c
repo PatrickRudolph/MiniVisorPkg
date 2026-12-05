@@ -107,6 +107,7 @@ CleanupLogger (
 }
 
 VOID
+MV_ASMAPI
 LogMessage (
     LOG_LEVEL Level,
     CONST CHAR* FunctionName,
@@ -138,6 +139,7 @@ LogMessage (
 }
 
 VOID
+MV_ASMAPI
 LogEarlyErrorMessage (
     CONST CHAR* Format,
     ...

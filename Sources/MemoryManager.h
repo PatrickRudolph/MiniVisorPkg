@@ -51,7 +51,7 @@ _Post_writable_byte_size_(PageCount * PAGE_SIZE)
 _Must_inspect_result_
 VOID*
 MmAllocatePages (
-    _In_ UINT8 PageCount
+    _In_ UINT16 PageCount
     );
 
 /*!

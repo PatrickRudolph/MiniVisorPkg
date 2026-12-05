@@ -117,6 +117,12 @@
     <ClInclude Include="Ia32Utils.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="HostSvm.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Svm.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="ExtendedPageTables.c">
@@ -135,6 +141,12 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="HostVmcall.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="HostSvm.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="NestedPageTables.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="HostUtils.c">

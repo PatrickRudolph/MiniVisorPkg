@@ -17,10 +17,43 @@ VMX_ERROR_WITHOUT_STATUS    equ     2
 KTRAP_FRAME_SIZE            equ     190h
 MACHINE_FRAME_SIZE          equ     28h
 
+;
+; Offsets within HYPERVISOR_CONTEXT. Keep in sync with Public.h.
+;
+HV_CTX_GUEST_VMCB_PA        equ     38h
+HV_CTX_HOST_VMCB_PA         equ     40h
+
+;
+; Offsets within VMCB. Keep in sync with Svm.h.
+;
+VMCB_GUEST_RIP              equ     (400h + 178h)
+VMCB_GUEST_RSP              equ     (400h + 1D8h)
+
 .code
 
 extern HandleVmExit : proc
 extern HandleVmExitFailure : proc
+extern HandleSvmExit : proc
+
+;
+; AMD SVM instructions, encoded as bytes so that any ml64 version assembles them.
+; All of them use RAX implicitly.
+;
+VMRUN_RAX macro
+        db      0Fh, 01h, 0D8h
+        endm
+
+VMMCALL_ macro
+        db      0Fh, 01h, 0D9h
+        endm
+
+VMLOAD_RAX macro
+        db      0Fh, 01h, 0DAh
+        endm
+
+VMSAVE_RAX macro
+        db      0Fh, 01h, 0DBh
+        endm
 
 ;
 ;   @brief The entry point for the hypervisor.
@@ -191,6 +224,124 @@ VmxError:
 AsmHypervisorEntryPoint endp
 
 ;
+;   @brief Starts the guest with AMD SVM and runs the VMRUN loop.
+;
+;   @details See Asm.nasm for the details. The guest starts at SvmResume, that
+;       is, returns from this function with all non-volatile registers restored.
+;
+;   @param[in] RCX - The host stack pointer, which points to HYPERVISOR_CONTEXT.
+;
+;   @param[in] RDX - The virtual address of the guest VMCB.
+;
+AsmSvmLaunch proc
+        push    rbx
+        push    rbp
+        push    rdi
+        push    rsi
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0a8h
+        movups  xmmword ptr [rsp +  0h], xmm6
+        movups  xmmword ptr [rsp + 10h], xmm7
+        movups  xmmword ptr [rsp + 20h], xmm8
+        movups  xmmword ptr [rsp + 30h], xmm9
+        movups  xmmword ptr [rsp + 40h], xmm10
+        movups  xmmword ptr [rsp + 50h], xmm11
+        movups  xmmword ptr [rsp + 60h], xmm12
+        movups  xmmword ptr [rsp + 70h], xmm13
+        movups  xmmword ptr [rsp + 80h], xmm14
+        movups  xmmword ptr [rsp + 90h], xmm15
+
+        mov     [rdx + VMCB_GUEST_RSP], rsp
+        lea     rax, SvmResume
+        mov     [rdx + VMCB_GUEST_RIP], rax
+
+        mov     rsp, rcx
+
+SvmLoop:
+        mov     rax, [rsp + HV_CTX_GUEST_VMCB_PA]
+        VMLOAD_RAX
+        VMRUN_RAX
+        VMSAVE_RAX
+        mov     rax, [rsp + HV_CTX_HOST_VMCB_PA]
+        VMLOAD_RAX
+
+        ;
+        ; Save the guest general purpose registers and volatile XMM registers.
+        ; The layout matches GUEST_REGISTERS.
+        ;
+        PUSHAQ
+        sub     rsp, 68h
+        movaps  xmmword ptr [rsp +  0h], xmm0
+        movaps  xmmword ptr [rsp + 10h], xmm1
+        movaps  xmmword ptr [rsp + 20h], xmm2
+        movaps  xmmword ptr [rsp + 30h], xmm3
+        movaps  xmmword ptr [rsp + 40h], xmm4
+        movaps  xmmword ptr [rsp + 50h], xmm5
+
+        ;
+        ; BOOLEAN continueVm = HandleSvmExit(stack);
+        ;
+        mov     rcx, rsp
+        sub     rsp, 20h
+        call    HandleSvmExit
+        add     rsp, 20h
+
+        movaps  xmm5, xmmword ptr [rsp + 50h]
+        movaps  xmm4, xmmword ptr [rsp + 40h]
+        movaps  xmm3, xmmword ptr [rsp + 30h]
+        movaps  xmm2, xmmword ptr [rsp + 20h]
+        movaps  xmm1, xmmword ptr [rsp + 10h]
+        movaps  xmm0, xmmword ptr [rsp +  0h]
+        add     rsp, 68h
+
+        test    al, al
+        jz      SvmExitVm
+
+        POPAQ
+        jmp     SvmLoop
+
+SvmExitVm:
+        ;
+        ; Termination of the VM is requested. HandleSvmExit already disabled
+        ; SVM and set GIF.
+        ;   RCX = Guest RIP for the next instruction
+        ;   RDX = Guest RSP
+        ;   R8  = Guest RFLAGS
+        ;
+        POPAQ
+        push    r8
+        popfq
+        mov     rsp, rdx
+        push    rcx
+        ret
+
+SvmResume:
+        movups  xmm6,  xmmword ptr [rsp +  0h]
+        movups  xmm7,  xmmword ptr [rsp + 10h]
+        movups  xmm8,  xmmword ptr [rsp + 20h]
+        movups  xmm9,  xmmword ptr [rsp + 30h]
+        movups  xmm10, xmmword ptr [rsp + 40h]
+        movups  xmm11, xmmword ptr [rsp + 50h]
+        movups  xmm12, xmmword ptr [rsp + 60h]
+        movups  xmm13, xmmword ptr [rsp + 70h]
+        movups  xmm14, xmmword ptr [rsp + 80h]
+        movups  xmm15, xmmword ptr [rsp + 90h]
+        add     rsp, 0a8h
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rsi
+        pop     rdi
+        pop     rbp
+        pop     rbx
+        ret
+AsmSvmLaunch endp
+
+;
 ;   @brief Invalidates translations derived from EPT
 ;
 ;   @param[in] RCX - The type of invalidation.
@@ -286,6 +437,14 @@ AsmVmxCall proc
         vmcall
         ret
 AsmVmxCall endp
+
+;
+;   @brief Issues hypercall with VMMCALL (AMD). See AsmVmxCall.
+;
+AsmVmmCall proc
+        VMMCALL_
+        ret
+AsmVmmCall endp
 
 ;
 ;   @brief Returns the return address from this function.

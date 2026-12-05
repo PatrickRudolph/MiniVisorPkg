@@ -135,6 +135,8 @@
     <ClInclude Include="Platform\Windows\WinPlatform.h" />
     <ClInclude Include="Public.h" />
     <ClInclude Include="Ia32Utils.h" />
+    <ClInclude Include="HostSvm.h" />
+    <ClInclude Include="Svm.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="ExtendedPageTables.c" />
@@ -145,6 +147,8 @@
     <ClCompile Include="MemoryManager.c" />
     <ClCompile Include="MemoryType.c" />
     <ClCompile Include="MiniVisor.c" />
+    <ClCompile Include="HostSvm.c" />
+    <ClCompile Include="NestedPageTables.c" />
     <ClCompile Include="Platform\EFI\EfiBitmap.c">
       <ExcludedFromBuild Condition="'$(Configuration)'!='UEFI'">true</ExcludedFromBuild>
     </ClCompile>

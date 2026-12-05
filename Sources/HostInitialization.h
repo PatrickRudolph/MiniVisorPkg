@@ -12,8 +12,11 @@
 
 /*!
     @brief Initializes the host environment.
+
+    @return MV_STATUS_SUCCESS on success; otherwise, an appropriate error code.
  */
-VOID
+_Must_inspect_result_
+MV_STATUS
 InitializeHostEnvironment (
     );
 

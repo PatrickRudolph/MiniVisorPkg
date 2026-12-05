@@ -12,6 +12,8 @@
 #include <Library/UefiLib.h>
 #include <Library/DebugLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/SynchronizationLib.h>
+#include <Library/BaseLib.h>
 
 //
 // "structure was padded due to alignment specifier"
@@ -93,6 +95,10 @@ void __lidt(void *);
 void __sidt(void *);
 void __stosq(unsigned __int64 *, unsigned __int64, unsigned __int64);
 void __vmx_off(void);
+void __svm_clgi(void);
+void __svm_stgi(void);
+void __svm_vmload(unsigned __int64);
+void __svm_vmsave(unsigned __int64);
 void __vmx_vmptrst(unsigned __int64 *);
 void __writecr0(unsigned __int64);
 void __writecr2(unsigned __int64);
@@ -106,6 +112,25 @@ void _lgdt(void *);
 void _sgdt(void *);
 void _xsetbv(unsigned int, unsigned __int64);
 unsigned char _BitScanForward64(unsigned long *, unsigned __int64);
+
+//
+// Calling convention of functions written in assembly and of C functions called
+// from assembly. GCC defaults to the System V ABI while the assembly code is
+// written for the Microsoft x64 calling convention.
+//
+#define MV_ASMAPI                       EFIAPI
+
+//
+// Hints the processor that the code is in a spin-wait loop.
+//
+#define MV_YIELD_PROCESSOR()            CpuPause()
+
+//
+// Atomically compares *Destination with Comparand and, if equal, replaces it
+// with Exchange. Returns the original value of *Destination.
+//
+#define MV_INTERLOCKED_COMPARE_EXCHANGE(Destination, Exchange, Comparand) \
+    InterlockedCompareExchange32((volatile UINT32*)(Destination), (Comparand), (Exchange))
 
 //
 // Required. Otherwise, link error occurs.

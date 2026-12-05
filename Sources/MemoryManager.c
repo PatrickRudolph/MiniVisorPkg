@@ -53,7 +53,7 @@ typedef struct _MEMORY_MANAGER_CONTEXT
     // AllocatedPages[0], the memory manager sets 3 to AllocationLengthMap[0].
     // This is used to know the page length from the pointer on FreePages().
     //
-    UINT8* AllocationLengthMap;
+    UINT16* AllocationLengthMap;
 } MEMORY_MANAGER_CONTEXT;
 
 //
@@ -73,7 +73,7 @@ MmInitializeMemoryManager (
     UINT32 bitmapBytesCount;
     UINT32 bitmapPagesCount;
     VOID* bitmap;
-    UINT8* lengthMap;
+    UINT16* lengthMap;
     UINT32 lengthMapBytesCount;
     UINT32 lengthMapPagesCount;
     MEMORY_MANAGER_CONTEXT* memoryManager;
@@ -117,11 +117,11 @@ MmInitializeMemoryManager (
     }
 
     //
-    // Compute the how many bytes are required to make the array of UINT8s
+    // Compute the how many bytes are required to make the array of UINT16s
     // (lengths) for "PageCount" entries. Then, round it up to the page count
     // and allocate it.
     //
-    lengthMapBytesCount = (PageCount * sizeof(UINT8));
+    lengthMapBytesCount = (PageCount * sizeof(UINT16));
     lengthMapPagesCount = BYTES_TO_PAGES(lengthMapBytesCount);
     lengthMap = AllocateSystemMemory(lengthMapPagesCount);
     if (lengthMap == NULL)
@@ -197,7 +197,7 @@ MmCleanupMemoryManager (
                        ((memoryManager->PageCount % CHAR_BIT) != 0);
     bitmapPagesCount = BYTES_TO_PAGES(bitmapBytesCount);
 
-    lengthMapBytesCount = (memoryManager->PageCount * sizeof(UINT8));
+    lengthMapBytesCount = (memoryManager->PageCount * sizeof(UINT16));
     lengthMapPagesCount = BYTES_TO_PAGES(lengthMapBytesCount);
 
     FreeSystemMemory(memoryManager->AllocationBitmap,
@@ -213,7 +213,7 @@ MmCleanupMemoryManager (
 _Use_decl_annotations_
 VOID*
 MmAllocatePages (
-    UINT8 PageCount
+    UINT16 PageCount
     )
 {
     VOID* pages;
@@ -261,7 +261,7 @@ MmFreePages (
     UINT32 bitIndex;
     MEMORY_MANAGER_CONTEXT* memoryManager;
     UINT8 oldIrql;
-    UINT8 pageLength;
+    UINT16 pageLength;
 
     memoryManager = &g_MemoryManager;
 

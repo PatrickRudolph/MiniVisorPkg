@@ -12,6 +12,7 @@
 #include "Platform.h"
 #include "MemoryManager.h"
 #include "Logger.h"
+#include "Svm.h"
 
 /*!
     @brief Splits a 2MB PDE to 512 PTEs.
@@ -409,7 +410,14 @@ GetPhysicalAddressForGuest (
     pa = MV_INVALID_PHYSICAL_ADDRESS;
     helper.AsUInt64 = GuestVirtualAddress;
     permission.Flags = 0;
-    guestCr3.Flags = VmxRead(VMCS_GUEST_CR3);
+    if (Context->GuestVmcb != NULL)
+    {
+        guestCr3.Flags = Context->GuestVmcb->StateSaveArea.Cr3;
+    }
+    else
+    {
+        guestCr3.Flags = VmxRead(VMCS_GUEST_CR3);
+    }
 
     //
     // Read the guest PML4E from the guest CR3. If the page is present, save the

@@ -54,6 +54,16 @@
 #define MV_SECTION_INIT     __declspec(code_seg("INIT"))
 #define MV_SECTION_PAGED    __declspec(code_seg("PAGE"))
 
+//
+// Calling convention of assembly functions. Always the Microsoft x64 one.
+//
+#define MV_ASMAPI
+
+#define MV_YIELD_PROCESSOR()    YieldProcessor()
+
+#define MV_INTERLOCKED_COMPARE_EXCHANGE(Destination, Exchange, Comparand) \
+    ((UINT32)InterlockedCompareExchange((volatile LONG*)(Destination), (LONG)(Exchange), (LONG)(Comparand)))
+
 #define MV_ASSERT(x)        NT_ASSERT(x)
 #define MV_VERIFY(x)        NT_VERIFY(x)
 #define MV_MAX(x, y)        max((x), (y))

@@ -81,6 +81,11 @@ typedef struct _GUEST_CONTEXT
     // The guest states stored in the VMCS.
     //
     VMCS_BASED_REGISTERS VmcsBasedRegisters;
+
+    //
+    // AMD SVM only. The guest VMCB. NULL on Intel VT-x.
+    //
+    struct _VMCB* Vmcb;
 } GUEST_CONTEXT;
 
 /*!

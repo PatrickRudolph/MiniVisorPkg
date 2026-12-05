@@ -14,5 +14,6 @@
     @brief The array of the default host exception handlers.
  */
 VOID
+MV_ASMAPI
 AsmDefaultExceptionHandlers (
     );

@@ -23,6 +23,13 @@
 #include "Ia32.h"
 
 //
+// The offset of the field within the structure.
+//
+#if !defined(OFFSET_OF)
+#define OFFSET_OF(Type, Field)  FIELD_OFFSET(Type, Field)
+#endif
+
+//
 // The platform agnostic status type.
 //
 typedef _Return_type_success_(return >= 0) long MV_STATUS;

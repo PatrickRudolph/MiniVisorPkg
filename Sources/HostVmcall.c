@@ -8,6 +8,7 @@
     @copyright Copyright (c) 2020 - , Satoshi Tanda. All rights reserved.
  */
 #include "HostVmcall.h"
+#include "HostSvm.h"
 
 _Use_decl_annotations_
 VOID
@@ -17,6 +18,15 @@ HandleVmcallUninstall (
 {
     GDTR gdtr;
     IDTR idtr;
+
+    //
+    // AMD SVM has its own implementation.
+    //
+    if (GuestContext->Vmcb != NULL)
+    {
+        HandleSvmVmcallUninstall(GuestContext);
+        goto Exit;
+    }
 
     //
     // This hypercall is not allowed for ring 3.
