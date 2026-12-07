@@ -207,3 +207,22 @@ UnmapGuestPage (
     _Inout_ MEMORY_ACCESS_CONTEXT* Context,
     _In_ VOID* MappedVa
     );
+
+UINT64
+ReadGuestPhysicalUInt64 (
+    _Inout_ MEMORY_ACCESS_CONTEXT* Context,
+    _In_ UINT64 PhysicalAddress
+    );
+
+/*!
+    @brief Reads or writes guest physical memory within one page (debugger).
+        Size must not cross the page of PhysicalAddress.
+ */
+VOID
+AccessGuestPhysicalPage (
+    _Inout_ MEMORY_ACCESS_CONTEXT* Context,
+    _In_ BOOLEAN Write,
+    _In_ UINT64 PhysicalAddress,
+    _Inout_ VOID* Buffer,
+    _In_ UINT64 Size
+    );

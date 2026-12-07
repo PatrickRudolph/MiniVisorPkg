@@ -36,9 +36,10 @@
 #define NPT_DEFAULT_FLAGS   (NPT_PRESENT | NPT_WRITE | NPT_USER)
 
 //
-// The maximum number of PML4 entries (512GB each) to populate. Covers 8TB.
+// The maximum number of PML4 entries (512GB each) to populate. Covers the full
+// 48-bit physical address space: 64-bit PCI BARs can sit near the top (64TB+).
 //
-#define NPT_MAX_PML4_ENTRIES 16
+#define NPT_MAX_PML4_ENTRIES 512
 
 /*!
     @brief Frees the table and all subtables recursively.
@@ -109,6 +110,98 @@ AllocateFilledTable (
         table[i] = (BaseAddress + (i * EntrySize)) | flags;
     }
     return table;
+}
+
+/*!
+    @brief Splits the large pages mapping the range down to 4KB pages and
+        write-protects the 4KB pages.
+
+    @param[in] Pml4 - The PML4 of the nested page tables.
+
+    @param[in] Base - The physical address of the range.
+
+    @param[in] Size - The size of the range in bytes.
+
+    @return MV_STATUS_SUCCESS on success; otherwise, an appropriate error code.
+ */
+static
+MV_STATUS
+WriteProtectRange4K (
+    _In_ UINT64* Pml4,
+    _In_ UINT64 Base,
+    _In_ UINT64 Size
+    )
+{
+    static CONST UINT64 oneGigabyte = (1ull << 30);
+    static CONST UINT64 twoMegabytes = (1ull << 21);
+
+    for (UINT64 pa = (Base & ~(PAGE_SIZE - 1)); pa < (Base + Size); pa += PAGE_SIZE)
+    {
+        UINT64* pdpt;
+        UINT64* pd;
+        UINT64* pt;
+        UINT32 pml4Index = (UINT32)((pa >> 39) & (NPT_ENTRY_COUNT - 1));
+        UINT32 pdptIndex = (UINT32)((pa >> 30) & (NPT_ENTRY_COUNT - 1));
+        UINT32 pdIndex = (UINT32)((pa >> 21) & (NPT_ENTRY_COUNT - 1));
+        UINT32 ptIndex = (UINT32)((pa >> 12) & (NPT_ENTRY_COUNT - 1));
+
+        if ((Pml4[pml4Index] & NPT_PRESENT) == 0)
+        {
+            return MV_STATUS_UNSUCCESSFUL;
+        }
+        pdpt = GetVirtualAddress(Pml4[pml4Index] & NPT_PFN_MASK);
+
+        if ((pdpt[pdptIndex] & NPT_LARGE_PAGE) != 0)
+        {
+            pd = AllocateFilledTable(pa & ~(oneGigabyte - 1), twoMegabytes);
+            if (pd == NULL)
+            {
+                return MV_STATUS_INSUFFICIENT_RESOURCES;
+            }
+            pdpt[pdptIndex] = GetPhysicalAddress(pd) | NPT_DEFAULT_FLAGS;
+        }
+        pd = GetVirtualAddress(pdpt[pdptIndex] & NPT_PFN_MASK);
+
+        if ((pd[pdIndex] & NPT_LARGE_PAGE) != 0)
+        {
+            pt = AllocateFilledTable(pa & ~(twoMegabytes - 1), PAGE_SIZE);
+            if (pt == NULL)
+            {
+                return MV_STATUS_INSUFFICIENT_RESOURCES;
+            }
+            pd[pdIndex] = GetPhysicalAddress(pt) | NPT_DEFAULT_FLAGS;
+        }
+        pt = GetVirtualAddress(pd[pdIndex] & NPT_PFN_MASK);
+
+        pt[ptIndex] &= ~NPT_WRITE;
+    }
+    return MV_STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+UINT64*
+NptGetLeafEntry (
+    SVM_SHARED_CONTEXT* SvmContext,
+    UINT64 PhysicalAddress
+    )
+{
+    UINT64* table;
+    UINT64* entry;
+
+    table = SvmContext->NptPml4;
+    for (UINT32 shift = 39; ; shift -= 9)
+    {
+        entry = &table[(PhysicalAddress >> shift) & (NPT_ENTRY_COUNT - 1)];
+        if ((*entry & NPT_PRESENT) == 0)
+        {
+            return NULL;
+        }
+        if ((shift == 12) || ((shift != 39) && ((*entry & NPT_LARGE_PAGE) != 0)))
+        {
+            return entry;
+        }
+        table = GetVirtualAddress(*entry & NPT_PFN_MASK);
+    }
 }
 
 _Use_decl_annotations_
@@ -202,6 +295,85 @@ InitializeNestedPageTables (
     else
     {
         LOG_WARNING("APIC base %016llx is outside the NPT range.", apicBase);
+    }
+
+    //
+    // Write-protect the 2MB pages of ECAM to trace PCI config space writes.
+    // Only the part within the 1GB page that contains the ECAM base is covered.
+    //
+    if (SvmContext->EcamSize != 0)
+    {
+        ADDRESS_TRANSLATION_HELPER ecamIndex;
+        UINT64 ecamBase, ecamEnd, oneGigabyteEnd;
+
+        ecamBase = SvmContext->EcamBasePa & ~(twoMegabytes - 1);
+        ecamEnd = SvmContext->EcamBasePa + SvmContext->EcamSize;
+        oneGigabyteEnd = (ecamBase & ~(oneGigabyte - 1)) + oneGigabyte;
+        if (ecamEnd > oneGigabyteEnd)
+        {
+            LOG_WARNING("ECAM %016llx-%016llx spans 1GB pages, tracing up to %016llx.",
+                        ecamBase, ecamEnd, oneGigabyteEnd);
+            ecamEnd = oneGigabyteEnd;
+        }
+
+        ecamIndex.AsUInt64 = ecamBase;
+        if (ecamIndex.AsIndex.Pml4 < pml4EntryCount)
+        {
+            UINT64* pdpt;
+            UINT64 pdptEntry;
+
+            pdpt = GetVirtualAddress(pml4[ecamIndex.AsIndex.Pml4] & NPT_PFN_MASK);
+            pdptEntry = pdpt[ecamIndex.AsIndex.Pdpt];
+            if ((pdptEntry & NPT_LARGE_PAGE) != 0)
+            {
+                pd = AllocateFilledTable(ecamBase & ~(oneGigabyte - 1), twoMegabytes);
+                if (pd == NULL)
+                {
+                    status = MV_STATUS_INSUFFICIENT_RESOURCES;
+                    goto Exit;
+                }
+                pdpt[ecamIndex.AsIndex.Pdpt] = GetPhysicalAddress(pd) | NPT_DEFAULT_FLAGS;
+            }
+            else
+            {
+                pd = GetVirtualAddress(pdptEntry & NPT_PFN_MASK);
+            }
+
+            for (UINT64 pa = ecamBase; pa < ecamEnd; pa += twoMegabytes)
+            {
+                UINT32 index = (UINT32)((pa >> 21) & (NPT_ENTRY_COUNT - 1));
+
+                if ((pd[index] & NPT_LARGE_PAGE) != 0)
+                {
+                    pd[index] &= ~NPT_WRITE;
+                }
+            }
+            SvmContext->EcamPd = pd;
+            SvmContext->EcamSize = ecamEnd - SvmContext->EcamBasePa;
+            LOG_INFO("Write-protected ECAM %016llx-%016llx.", ecamBase, ecamEnd);
+        }
+        else
+        {
+            SvmContext->EcamSize = 0;
+        }
+    }
+
+    //
+    // Write-protect the MMIO ranges to trace device register writes.
+    //
+    for (UINT32 i = 0; i < SvmContext->MmioTraceCount; ++i)
+    {
+        status = WriteProtectRange4K(pml4,
+                                     SvmContext->MmioTraceBase[i],
+                                     SvmContext->MmioTraceSize[i]);
+        if (MV_ERROR(status))
+        {
+            goto Exit;
+        }
+        LOG_INFO("Write-protected MMIO %a %016llx-%016llx.",
+                 SvmContext->MmioTraceName[i],
+                 SvmContext->MmioTraceBase[i],
+                 SvmContext->MmioTraceBase[i] + SvmContext->MmioTraceSize[i]);
     }
 
     SvmContext->NptPml4 = pml4;

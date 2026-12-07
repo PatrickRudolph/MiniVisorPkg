@@ -61,3 +61,16 @@ IsMtrrMsr (
 UINT32
 GetCurrentApicId (
     );
+
+/*!
+    @brief Checks whether the MSR write should be traced: TRUE unless the MSR
+        is loaded from the VMCB on VMRUN or is too noisy.
+
+    @param[in] Msr - The MSR to check.
+
+    @return TRUE if writes to the MSR should be intercepted and logged.
+ */
+BOOLEAN
+IsSvmTracedMsrWrite (
+    _In_ IA32_MSR_ADDRESS Msr
+    );

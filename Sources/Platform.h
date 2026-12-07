@@ -245,3 +245,50 @@ ReleaseSystemSpinLock (
     _Inout_ SPIN_LOCK* SpinLock,
     _In_ _IRQL_restores_ UINT8 PreviousContext
     );
+
+/*!
+    @brief Logs the firmware memory map captured at ExitBootServices (EFI only).
+        Only entries overlapping [Start, End) are logged; End 0 logs all.
+ */
+VOID
+LogFirmwareMemoryMap (
+    _In_ UINT64 Start,
+    _In_ UINT64 End
+    );
+
+/*!
+    @brief Raw serial port access for the GDB stub (EFI only).
+ */
+BOOLEAN
+PlatformSerialPoll (
+    VOID
+    );
+
+UINT8
+PlatformSerialReadByte (
+    VOID
+    );
+
+VOID
+PlatformSerialWrite (
+    _In_reads_bytes_(Length) CONST VOID* Data,
+    _In_ UINT64 Length
+    );
+
+/*!
+    @brief Drops all log output while TRUE (the GDB stub owns the serial port).
+ */
+VOID
+SetLoggerMuted (
+    _In_ BOOLEAN Muted
+    );
+
+/*!
+    @brief Reads the debug UART registers without side effects, for the GDB
+        stub status line: IER IIR LCR MCR LSR MSR USR TFL RFL, then the
+        SerialPortLib base, stride (| 0x100 for MMIO) and control bits (EFI only).
+ */
+VOID
+PlatformSerialRegisters (
+    _Out_ UINT32* Registers
+    );

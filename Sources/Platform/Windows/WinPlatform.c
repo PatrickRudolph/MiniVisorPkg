@@ -414,3 +414,58 @@ ReleaseSystemSpinLock (
 }
 
 #pragma warning(pop)
+
+VOID
+LogFirmwareMemoryMap (
+    UINT64 Start,
+    UINT64 End
+    )
+{
+    UNREFERENCED_PARAMETER(Start);
+    UNREFERENCED_PARAMETER(End);
+}
+
+BOOLEAN
+PlatformSerialPoll (
+    VOID
+    )
+{
+    return FALSE;
+}
+
+UINT8
+PlatformSerialReadByte (
+    VOID
+    )
+{
+    return 0;
+}
+
+VOID
+PlatformSerialWrite (
+    CONST VOID* Data,
+    UINT64 Length
+    )
+{
+    UNREFERENCED_PARAMETER(Data);
+    UNREFERENCED_PARAMETER(Length);
+}
+
+VOID
+SetLoggerMuted (
+    BOOLEAN Muted
+    )
+{
+    UNREFERENCED_PARAMETER(Muted);
+}
+
+VOID
+PlatformSerialRegisters (
+    UINT32* Registers
+    )
+{
+    for (UINT32 i = 0; i < 12; ++i)
+    {
+        Registers[i] = 0;
+    }
+}

@@ -35,6 +35,9 @@
 #define SVM_MSR_PATCH_LEVEL         ((IA32_MSR_ADDRESS)0x0000008B)
 #define SVM_MSR_PATCH_LOADER        ((IA32_MSR_ADDRESS)0xC0010020)
 #define SVM_MSR_X2APIC_ICR          ((IA32_MSR_ADDRESS)0x00000830)
+#define SVM_MMIO_TRACE_MAX              4
+#define SVM_MSR_MMIO_CFG_BASE           0xc0010058
+#define SVM_MSR_X2APIC_EOI          ((IA32_MSR_ADDRESS)0x0000080B)
 #define SVM_MSR_MTRR_DEF_TYPE       ((IA32_MSR_ADDRESS)0x000002FF)
 
 #define SVM_EFER_LMA                (1ull << 10)
@@ -48,8 +51,10 @@
 //
 // Intercept bits in the VMCB control area.
 //
+#define SVM_INTERCEPT_MISC1_NMI         (1u << 1)
 #define SVM_INTERCEPT_MISC1_INIT        (1u << 3)
 #define SVM_INTERCEPT_MISC1_CPUID       (1u << 18)
+#define SVM_INTERCEPT_MISC1_PAUSE       (1u << 23)
 #define SVM_INTERCEPT_MISC1_MSR_PROT    (1u << 28)
 #define SVM_INTERCEPT_MISC1_SHUTDOWN    (1u << 31)
 
@@ -75,9 +80,12 @@
 //
 #define SVM_EXIT_EXCEPTION_BASE         0x40
 #define SVM_EXIT_EXCEPTION_DE           (SVM_EXIT_EXCEPTION_BASE + 0)
+#define SVM_EXIT_EXCEPTION_DF           (SVM_EXIT_EXCEPTION_BASE + 8)
 #define SVM_EXIT_EXCEPTION_SX           (SVM_EXIT_EXCEPTION_BASE + 30)
+#define SVM_EXIT_NMI                    0x61
 #define SVM_EXIT_INIT                   0x63
 #define SVM_EXIT_CPUID                  0x72
+#define SVM_EXIT_PAUSE                  0x77
 #define SVM_EXIT_MSR                    0x7C
 #define SVM_EXIT_SHUTDOWN               0x7F
 #define SVM_EXIT_VMRUN                  0x80
@@ -320,6 +328,24 @@ typedef struct _SVM_SHARED_CONTEXT
     UINT64 ApicBasePa;
 
     //
+    // The PCIe ECAM (MMCONFIG) range, write-protected by NPT to trace config
+    // space writes, and the page directory that maps it with 2MB pages.
+    //
+    UINT64 EcamBasePa;
+    UINT64 EcamSize;
+    UINT64* EcamPd;
+
+    //
+    // MMIO ranges write-protected by NPT (4KB pages) to trace device register
+    // writes. See SvmHandleMmioWrite.
+    //
+    UINT64 MmioTraceBase[SVM_MMIO_TRACE_MAX];
+    UINT64 MmioTraceSize[SVM_MMIO_TRACE_MAX];
+    CONST CHAR* MmioTraceName[SVM_MMIO_TRACE_MAX];
+    UINT32 MmioTraceCount;
+    UINT32 Reserved4;
+
+    //
     // Available SVM features.
     //
     BOOLEAN DecodeAssists;
@@ -342,7 +368,36 @@ typedef struct _SVM_SHARED_CONTEXT
     // The array of per processor states. Indexed by the processor number.
     //
     SVM_PROCESSOR_STATE* Processors;
+
+    //
+    // The staging buffer for microcode patches the guest loads, and the lock
+    // serializing its use. See SvmLoadMicrocode in HostSvm.c.
+    //
+    UINT8* MicrocodeBuffer;
+    volatile UINT32 MicrocodeLock;
+    UINT32 Reserved3;
 } SVM_SHARED_CONTEXT;
+
+//
+// The size of SVM_SHARED_CONTEXT.MicrocodeBuffer in pages.
+//
+#define SVM_MICROCODE_BUFFER_PAGES      16
+
+//
+// Set to 1 to intercept and log MSR writes and to intercept PAUSE (see
+// SvmTraceMsr and SvmTraceHeartbeat). Changes the timing of the guest.
+//
+//
+// Set to 1 for the stall watchdog: intercept NMI and PAUSE, and send NMI to
+// processors that have not caused #VMEXIT for a while (see SvmWatchdog).
+//
+#ifndef SVM_WATCHDOG
+#define SVM_WATCHDOG                    1
+#endif
+
+#ifndef SVM_TRACE_MSR_WRITES
+#define SVM_TRACE_MSR_WRITES            0
+#endif
 
 //
 // TRUE when MiniVisor uses AMD SVM, FALSE when Intel VT-x.
@@ -362,6 +417,21 @@ _Must_inspect_result_
 MV_STATUS
 InitializeNestedPageTables (
     _Inout_ SVM_SHARED_CONTEXT* SvmContext
+    );
+
+/*!
+    @brief Returns the leaf NPT entry (1GB, 2MB or 4KB) mapping the address.
+
+    @param[in] SvmContext - The SVM shared context.
+
+    @param[in] PhysicalAddress - The guest physical address.
+
+    @return The pointer to the entry, or NULL when not mapped.
+ */
+UINT64*
+NptGetLeafEntry (
+    _In_ SVM_SHARED_CONTEXT* SvmContext,
+    _In_ UINT64 PhysicalAddress
     );
 
 /*!

@@ -8,12 +8,13 @@
   UNLOAD_IMAGE                   = DriverUnload
 
 [Sources]
-  ../../../Sources/Platform/EFI/EfiAsm.asm
+  ../../../Sources/Platform/EFI/EfiAsm.nasm
   ../../../Sources/Platform/EFI/EfiAsm.h
   ../../../Sources/Platform/EFI/EfiBitmap.c
   ../../../Sources/Platform/EFI/EfiBitmap.h
   ../../../Sources/Platform/EFI/EfiCommon.h
   ../../../Sources/Platform/EFI/EfiHostInitialization.c
+  ../../../Sources/Platform/EFI/EfiIntrinsicsGcc.c
   ../../../Sources/Platform/EFI/EfiHostInitialization.h
   ../../../Sources/Platform/EFI/EfiLogger.c
   ../../../Sources/Platform/EFI/EfiLogger.h
@@ -29,6 +30,12 @@
   ../../../Sources/HostUtils.h
   ../../../Sources/HostVmcall.c
   ../../../Sources/HostVmcall.h
+  ../../../Sources/HostSvm.c
+  ../../../Sources/GdbStub.c
+  ../../../Sources/GdbStub.h
+  ../../../Sources/HostSvm.h
+  ../../../Sources/NestedPageTables.c
+  ../../../Sources/Svm.h
   ../../../Sources/Logger.h
   ../../../Sources/MemoryAccess.c
   ../../../Sources/MemoryAccess.h
@@ -42,22 +49,31 @@
   ../../../Sources/Ia32Utils.c
   ../../../Sources/Ia32Utils.h
   ../../../Sources/Ia32.h
-  ../../../Sources/Asm.asm
+  ../../../Sources/Asm.nasm
   ../../../Sources/Asm.h
   ../../../Sources/Common.h
   ../../../Externals/ia32-doc/out/ia32.h
 
 [Packages]
   MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
   MiniVisorPkg/Builds/Platform/EFI/MiniVisorPkg.dec
 
 [LibraryClasses]
+  BaseLib
+  BaseMemoryLib
   UefiDriverEntryPoint
   UefiLib
   DevicePathLib
   SynchronizationLib
   MemoryAllocationLib
   PrintLib
+  SerialPortLib
+
+[Pcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase         ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterStride       ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialUseMmio              ## CONSUMES
 
 [Protocols]
   gEfiLoadedImageProtocolGuid                      ## CONSUMES
@@ -67,7 +83,7 @@
   gEfiEventExitBootServicesGuid                    ## CONSUMES
 
 [Depex]
-  TRUE
+  gEfiMpServiceProtocolGuid
 
 [BuildOptions.common.DXE_RUNTIME_DRIVER]
   # Detect use of deprecated interfaces if any.

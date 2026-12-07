@@ -382,3 +382,24 @@ ASM_PFX(AsmGetCurrentStackPointer):
         mov     rax, rsp
         add     rax, 8
         ret
+
+;
+; @brief Executes WRMSR and recovers from #GP.
+;
+; @details UINT64 AsmWriteMsrSafe (UINT32 Msr, UINT64 Value). Returns 0 on
+;     success and 1 when WRMSR caused #GP. HandleHostException resumes at
+;     AsmWriteMsrSafeRecovery when #GP occurs at AsmWriteMsrSafeWrmsr.
+;
+global ASM_PFX(AsmWriteMsrSafe)
+global ASM_PFX(AsmWriteMsrSafeWrmsr)
+global ASM_PFX(AsmWriteMsrSafeRecovery)
+ASM_PFX(AsmWriteMsrSafe):
+        mov     eax, edx
+        shr     rdx, 32
+ASM_PFX(AsmWriteMsrSafeWrmsr):
+        wrmsr
+        xor     eax, eax
+        ret
+ASM_PFX(AsmWriteMsrSafeRecovery):
+        mov     eax, 1
+        ret

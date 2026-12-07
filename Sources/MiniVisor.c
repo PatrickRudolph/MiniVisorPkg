@@ -735,12 +735,67 @@ InitializeSvmSharedContext (
         goto Exit;
     }
 
+    svmContext->MicrocodeBuffer = MmAllocatePages(SVM_MICROCODE_BUFFER_PAGES);
+    if (svmContext->MicrocodeBuffer == NULL)
+    {
+        status = MV_STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
+
     __cpuid(registers, CPUID_SVM_FEATURES);
     svmContext->DecodeAssists = BooleanFlagOn((UINT32)registers[3], CPUID_SVM_FEATURES_EDX_DECODE_ASSISTS);
     svmContext->FlushByAsid = BooleanFlagOn((UINT32)registers[3], CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID);
 
     apicBase.Flags = __readmsr(IA32_APIC_BASE);
     svmContext->ApicBasePa = (apicBase.ApicBase << PAGE_SHIFT);
+
+    //
+    // Locate ECAM from MMIO_CFG_BASE_ADDR: enable in bit 0, bus range
+    // (log2 of the bus count) in bits 5:2 and the base address in bits 47:20.
+    //
+    {
+        UINT64 mmioCfg;
+
+        mmioCfg = __readmsr(SVM_MSR_MMIO_CFG_BASE);
+        if (BooleanFlagOn(mmioCfg, 1))
+        {
+            svmContext->EcamBasePa = (mmioCfg & 0x0000fffffff00000ull);
+            svmContext->EcamSize = (1ull << ((mmioCfg >> 2) & 0xf)) << 20;
+        }
+        LOG_INFO("MMIO_CFG_BASE %016llx: ECAM %016llx size %llx",
+                 mmioCfg, svmContext->EcamBasePa, svmContext->EcamSize);
+    }
+
+    //
+    // MMIO ranges to trace writes to (Birman+ with GBE disabled, BARs as
+    // assigned by coreboot and kept by Windows).
+    //
+    {
+        static CONST struct
+        {
+            UINT64 Base;
+            UINT64 Size;
+            CONST CHAR* Name;
+        } mmioTrace[] =
+        {
+            //
+            // All BARs: bridge windows 08.3 (FE4, xHCI0), 03.1 (FE5, NVMe),
+            // 02.4 (FE6, NIC), 02.1 (FE7, NVMe) and 08.1 (FE8-FEA), except
+            // the NVMe doorbell pages FE501000-FE503FFF and FE701000-FE703FFF.
+            //
+            { 0xfe400000, 0x101000, "BAR" },
+            { 0xfe600000, 0x101000, "BAR" },
+            { 0xfe800000, 0x300000, "BAR" },
+        };
+
+        for (UINT32 i = 0; (i < RTL_NUMBER_OF(mmioTrace)) && (i < SVM_MMIO_TRACE_MAX); ++i)
+        {
+            svmContext->MmioTraceBase[i] = mmioTrace[i].Base;
+            svmContext->MmioTraceSize[i] = mmioTrace[i].Size;
+            svmContext->MmioTraceName[i] = mmioTrace[i].Name;
+            svmContext->MmioTraceCount = i + 1;
+        }
+    }
 
     //
     // Check whether INIT can be redirected to #SX by VM_CR.R_INIT. Without it,
@@ -788,7 +843,8 @@ InitializeSvmSharedContext (
     // Intercept:
     //  - EFER, to keep SVME set and hide it from the guest,
     //  - VM_CR and VM_HSAVE_PA, to hide and protect SVM,
-    //  - microcode patch level and loader, to prevent microcode update,
+    //  - the microcode patch loader, to load patches from the hypervisor with
+    //    a host address (see SvmLoadMicrocode),
     //  - the x2APIC ICR, for the INIT-SIPI-SIPI emulation,
     //  - PAT, to virtualize it with G_PAT (guest RDMSR and WRMSR of PAT access
     //    the host PAT otherwise),
@@ -805,10 +861,34 @@ InitializeSvmSharedContext (
     UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_VM_CR, OperationWrite, TRUE);
     UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_VM_HSAVE_PA, OperationRead, TRUE);
     UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_VM_HSAVE_PA, OperationWrite, TRUE);
-    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_PATCH_LEVEL, OperationRead, TRUE);
     UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_PATCH_LOADER, OperationWrite, TRUE);
     UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_X2APIC_ICR, OperationWrite, TRUE);
+    //
+    // The x2APIC EOI, so that every interrupt causes #VMEXIT and the heartbeat
+    // trace (SvmTraceHeartbeat) keeps running. The write passes through.
+    //
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_X2APIC_EOI, OperationWrite, TRUE);
     UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, IA32_PAT, OperationRead, TRUE);
+    //
+    // Trace: intercept writes to MSRs that are not loaded from the VMCB, and
+    // reads of the microcode patch level, to log them (see SvmTraceMsr).
+    //
+#if SVM_TRACE_MSR_WRITES
+    for (UINT32 i = 0; i <= 0x1fff; ++i)
+    {
+        static CONST UINT32 bases[] = { 0x00000000, 0xc0000000, 0xc0010000 };
+
+        for (UINT32 j = 0; j < RTL_NUMBER_OF(bases); ++j)
+        {
+            if (IsSvmTracedMsrWrite(bases[j] + i) != FALSE)
+            {
+                UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap,
+                                       bases[j] + i, OperationWrite, TRUE);
+            }
+        }
+    }
+#endif
+    UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, SVM_MSR_PATCH_LEVEL, OperationRead, TRUE);
     UpdateMsrPermissionMap(&SharedProcessorContext->MsrPermissionMap, IA32_PAT, OperationWrite, TRUE);
     for (IA32_MSR_ADDRESS msr = IA32_MTRR_PHYSBASE0; msr <= IA32_MTRR_FIX4K_F8000; ++msr)
     {
@@ -848,6 +928,11 @@ CleanupSvmSharedContext (
     {
         MmFreePages(SvmContext->Processors);
         SvmContext->Processors = NULL;
+    }
+    if (SvmContext->MicrocodeBuffer != NULL)
+    {
+        MmFreePages(SvmContext->MicrocodeBuffer);
+        SvmContext->MicrocodeBuffer = NULL;
     }
 }
 
@@ -939,10 +1024,28 @@ SetupVmcb (
     //    intercepted, per the architecture),
     //  - #SX, which is a redirected INIT (VM_CR.R_INIT),
     //  - #DE, purely for demonstration (see HandleSvmDivideError).
+    //  - #DF, to dump the guest state before a triple fault (see
+    //    HandleSvmDoubleFault).
     //
     control->InterceptMisc1 = SVM_INTERCEPT_MISC1_CPUID |
                               SVM_INTERCEPT_MISC1_MSR_PROT |
                               SVM_INTERCEPT_MISC1_SHUTDOWN;
+#if SVM_TRACE_MSR_WRITES
+    //
+    // Trace: exit on every 1000th PAUSE, so that processors spinning with
+    // interrupts disabled still report heartbeats.
+    //
+    control->InterceptMisc1 |= SVM_INTERCEPT_MISC1_PAUSE;
+    control->PauseFilterCount = 1000;
+#endif
+#if SVM_WATCHDOG
+    //
+    // Watchdog: exit on every 1000th PAUSE so that spinning processors keep
+    // running the watchdog, and intercept NMI to catch the watchdog NMI.
+    //
+    control->InterceptMisc1 |= SVM_INTERCEPT_MISC1_PAUSE | SVM_INTERCEPT_MISC1_NMI;
+    control->PauseFilterCount = 1000;
+#endif
     control->InterceptMisc2 = SVM_INTERCEPT_MISC2_VMRUN |
                               SVM_INTERCEPT_MISC2_VMMCALL |
                               SVM_INTERCEPT_MISC2_VMLOAD |
@@ -950,7 +1053,8 @@ SetupVmcb (
                               SVM_INTERCEPT_MISC2_STGI |
                               SVM_INTERCEPT_MISC2_CLGI |
                               SVM_INTERCEPT_MISC2_SKINIT;
-    control->InterceptException = (1u << DivideError);
+    control->InterceptException = (1u << DivideError) |
+                                  (1u << DoubleFault);
     if (svmContext->InitRedirection != FALSE)
     {
         control->InterceptException |= (1u << 30);
@@ -1963,7 +2067,9 @@ InitializeMiniVisor (
     // 512 EPT page tables). Add 64 pages for the rest of EPT tables, control
     // structures etc.
     //
-    status = MmInitializeMemoryManager(GetActiveProcessorCount() * (512 + 80));
+    status = MmInitializeMemoryManager(GetActiveProcessorCount() * (512 + 80) +
+                                       SVM_MICROCODE_BUFFER_PAGES +
+                                       512);    // NPT PDPTs for the full 48-bit PA space
     if (MV_ERROR(status))
     {
         LOG_ERROR("MmInitializeMemoryManager failed : %08x", status);

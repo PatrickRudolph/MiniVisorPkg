@@ -1039,6 +1039,12 @@ HandleHostException (
         {
             return;
         }
+        if ((Stack->InterruptNumber == GeneralProtection) &&
+            (Stack->Rip == (UINT64)AsmWriteMsrSafeWrmsr))
+        {
+            ((EXCEPTION_STACK*)Stack)->Rip = (UINT64)AsmWriteMsrSafeRecovery;
+            return;
+        }
         LOG_ERROR("Exception or interrupt 0x%llx(0x%llx)", Stack->InterruptNumber, Stack->ErrorCode);
         LOG_ERROR("RIP  - %016llx, CS  - %016llx, RFLAGS - %016llx", Stack->Rip, Stack->Cs, Stack->Rflags.Flags);
         LOG_ERROR("RAX  - %016llx, RCX - %016llx, RDX - %016llx", Stack->Rax, Stack->Rcx, Stack->Rdx);

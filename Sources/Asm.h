@@ -157,3 +157,34 @@ UINT64
 MV_ASMAPI
 AsmGetCurrentStackPointer (
     );
+
+/*!
+    @brief Executes WRMSR and recovers from #GP.
+
+    @param[in] Msr - The MSR to write.
+
+    @param[in] Value - The value to write.
+
+    @return 0 on success, 1 when WRMSR caused #GP.
+ */
+UINT64
+MV_ASMAPI
+AsmWriteMsrSafe (
+    _In_ UINT32 Msr,
+    _In_ UINT64 Value
+    );
+
+//
+// The WRMSR instruction in AsmWriteMsrSafe, and where to resume on #GP.
+//
+VOID
+MV_ASMAPI
+AsmWriteMsrSafeWrmsr (
+    VOID
+    );
+
+VOID
+MV_ASMAPI
+AsmWriteMsrSafeRecovery (
+    VOID
+    );

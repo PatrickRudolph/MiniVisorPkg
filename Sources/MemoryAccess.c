@@ -720,3 +720,37 @@ UnmapGuestPage (
 
     UnmapPa(Context);
 }
+
+/*!
+    @brief Reads a UINT64 from a guest physical address (diagnostics only).
+ */
+UINT64
+ReadGuestPhysicalUInt64 (
+    MEMORY_ACCESS_CONTEXT* Context,
+    UINT64 PhysicalAddress
+    )
+{
+    UINT64 value;
+
+    ReadOrWriteOnPhysicalAddress(Context, OperationRead, PhysicalAddress & ~7ull, &value, sizeof(value));
+    return value;
+}
+
+/*!
+    @brief Reads or writes guest physical memory within one page (debugger).
+ */
+VOID
+AccessGuestPhysicalPage (
+    _Inout_ MEMORY_ACCESS_CONTEXT* Context,
+    _In_ BOOLEAN Write,
+    _In_ UINT64 PhysicalAddress,
+    _Inout_ VOID* Buffer,
+    _In_ UINT64 Size
+    )
+{
+    ReadOrWriteOnPhysicalAddress(Context,
+                                 Write ? OperationWrite : OperationRead,
+                                 PhysicalAddress,
+                                 Buffer,
+                                 Size);
+}
